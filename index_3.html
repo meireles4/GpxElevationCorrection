@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPX elevation corrector</title>
+<style>
+  body {
+    font-family: system-ui, sans-serif;
+    max-width: 620px;
+    margin: 40px auto;
+    padding: 0 16px;
+    line-height: 1.5;
+    color: #222;
+  }
+  h1 { font-size: 1.4rem; }
+  #drop {
+    border: 2px dashed #aaa;
+    border-radius: 6px;
+    padding: 32px 16px;
+    text-align: center;
+    cursor: pointer;
+  }
+  #drop.over { border-color: #333; background: #f2f2f2; }
+  button { font: inherit; padding: 8px 14px; cursor: pointer; }
+  button[disabled] { cursor: default; opacity: .5; }
+  table { border-collapse: collapse; width: 100%; margin-top: 16px; }
+  th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { background: #f2f2f2; }
+  progress { width: 100%; }
+  .muted { color: #666; font-size: .9rem; }
+  .hidden { display: none; }
+  .error { color: #b00; }
+  footer { margin-top: 40px; border-top: 1px solid #ddd; padding-top: 12px; }
+  footer a { color: #555; }
+</style>
+</head>
+<body>
+
+<h1>GPX elevation corrector</h1>
+<p class="muted">Replaces the elevation in a GPX file with terrain data and saves the result as a new file, leaving the original untouched. Everything runs in your browser — nothing is uploaded.</p>
+
+<div id="drop">
+  <p><strong>Drop a .gpx file here</strong> or <button type="button" id="pick">choose a file</button></p>
+  <p class="muted" id="filename">No file selected</p>
+</div>
+<input type="file" id="input" accept=".gpx,application/gpx+xml" class="hidden">
+
+<p>
+  <button type="button" id="run" disabled>Correct elevation</button>
+  <button type="button" id="save" disabled>Download corrected file</button>
+</p>
+
+<div id="status"></div>
+
+<table id="results" class="hidden">
+  <thead>
+    <tr><th>Measure</th><th>Original</th><th>Corrected</th><th>Difference</th></tr>
+  </thead>
+  <tbody></tbody>
+</table>
+<p class="muted" id="note"></p>
+
+<footer class="muted">
+  <p>Elevation data: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a> (Mapzen / AWS Open Data). Use requires <a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md">attribution to the underlying data sources</a>.</p>
+</footer>
+
+<script>
+const TILE_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium';
+const TILE_Z = 13;
+const TILE_PX = 256;
+const CONCURRENCY = 6;
+const GAIN_THRESHOLD = 3;
+const SMOOTH_WINDOW = 5;
+
+const dropEl = document.getElementById('drop');
+const inputEl = document.getElementById('input');
+const pickBtn = document.getElementById('pick');
+const runBtn = document.getElementById('run');
+const saveBtn = document.getElementById('save');
+const statusEl = document.getElementById('status');
+const filenameEl = document.getElementById('filename');
+const resultsEl = document.getElementById('results');
+const noteEl = document.getElementById('note');
+
+const tileCache = new Map();
+let currentFile = null;
+let outputName = null;
+let outputText = null;
+
+/* ---------- choosing a file ---------- */
+
+pickBtn.addEventListener('click', (e) => { e.stopPropagation(); inputEl.click(); });
+dropEl.addEventListener('click', () => inputEl.click());
+inputEl.addEventListener('change', () => {
+  if (inputEl.files[0]) setFile(inputEl.files[0]);
+});
+
+dropEl.addEventListener('dragover', (e) => { e.preventDefault(); dropEl.classList.add('over'); });
+dropEl.addEventListener('dragleave', () => dropEl.classList.remove('over'));
+dropEl.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropEl.classList.remove('over');
+  if (e.dataTransfer.files[0]) setFile(e.dataTransfer.files[0]);
+});
+
+function setFile(file) {
+  currentFile = file;
+  outputText = null;
+  outputName = file.name.replace(/\.gpx$/i, '') + '-corrected.gpx';
+  filenameEl.textContent = file.name;
+  runBtn.disabled = false;
+  saveBtn.disabled = true;
+  resultsEl.classList.add('hidden');
+  noteEl.textContent = '';
+  statusEl.textContent = '';
+}
+
+/* ---------- correcting ---------- */
+
+runBtn.addEventListener('click', async () => {
+  runBtn.disabled = true;
+  saveBtn.disabled = true;
+  statusEl.innerHTML = '';
+  try {
+    await correct();
+  } catch (err) {
+    showError(err.message);
+  }
+  runBtn.disabled = false;
+});
+
+async function correct() {
+  const doc = new DOMParser().parseFromString(await currentFile.text(), 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length) throw new Error('That file is not valid XML.');
+
+  const tag = (name) => Array.from(doc.getElementsByTagNameNS('*', name));
+  const trackPoints = [...tag('trkpt'), ...tag('rtept')];
+  const waypoints = tag('wpt');
+  if (!trackPoints.length && !waypoints.length) {
+    throw new Error('No track, route or waypoints found in this file.');
+  }
+
+  const original = trackPoints.map(readEle);
+  const coords = [...trackPoints, ...waypoints].map(p => [
+    parseFloat(p.getAttribute('lat')),
+    parseFloat(p.getAttribute('lon'))
+  ]);
+
+  const elevations = await lookup(coords);
+  const corrected = smooth(elevations.slice(0, trackPoints.length));
+  const wptElevations = elevations.slice(trackPoints.length);
+
+  trackPoints.forEach((pt, i) => writeEle(doc, pt, corrected[i]));
+  waypoints.forEach((pt, i) => writeEle(doc, pt, wptElevations[i]));
+  outputText = new XMLSerializer().serializeToString(doc);
+
+  statusEl.innerHTML = '<p>Done.</p>';
+  showResults(original, corrected);
+  saveBtn.disabled = false;
+}
+
+/* ---------- terrain tiles ---------- */
+
+async function lookup(coords) {
+  const scale = Math.pow(2, TILE_Z) * TILE_PX;
+  const points = coords.map(([lat, lon]) => ({
+    gx: ((lon + 180) / 360) * scale - 0.5,
+    gy: latToY(lat, scale) - 0.5
+  }));
+
+  const needed = new Set();
+  for (const p of points) {
+    for (const dx of [0, 1]) for (const dy of [0, 1]) {
+      const px = wrap(Math.floor(p.gx) + dx, scale);
+      const py = clamp(Math.floor(p.gy) + dy, 0, scale - 1);
+      needed.add(Math.floor(px / TILE_PX) + '/' + Math.floor(py / TILE_PX));
+    }
+  }
+  const keys = [...needed].filter(k => !tileCache.has(k));
+
+  const label = document.createElement('p');
+  label.textContent = `Reading terrain for ${coords.length} points…`;
+  const bar = document.createElement('progress');
+  bar.max = Math.max(keys.length, 1);
+  bar.value = keys.length ? 0 : 1;
+  statusEl.append(label, bar);
+
+  let cursor = 0, failed = 0;
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, keys.length) }, async () => {
+    while (cursor < keys.length) {
+      const key = keys[cursor++];
+      try {
+        tileCache.set(key, await loadTile(key));
+      } catch (_) {
+        tileCache.set(key, null);
+        failed++;
+      }
+      bar.value++;
+    }
+  }));
+  if (keys.length && failed === keys.length) {
+    throw new Error('Could not load terrain data. Check your connection and try again.');
+  }
+
+  return points.map(p => {
+    const x0 = Math.floor(p.gx), y0 = Math.floor(p.gy);
+    const fx = p.gx - x0, fy = p.gy - y0;
+    const a = pixel(x0, y0, scale), b = pixel(x0 + 1, y0, scale);
+    const c = pixel(x0, y0 + 1, scale), d = pixel(x0 + 1, y0 + 1, scale);
+    if (![a, b, c, d].every(Number.isFinite)) return NaN;
+    return a * (1 - fx) * (1 - fy) + b * fx * (1 - fy) + c * (1 - fx) * fy + d * fx * fy;
+  });
+}
+
+async function loadTile(key) {
+  const [x, y] = key.split('/');
+  const res = await fetch(`${TILE_URL}/${TILE_Z}/${x}/${y}.png`);
+  if (!res.ok) throw new Error('tile ' + res.status);
+  const bitmap = await createImageBitmap(await res.blob());
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = TILE_PX;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(bitmap, 0, 0);
+  bitmap.close();
+  return ctx.getImageData(0, 0, TILE_PX, TILE_PX).data;
+}
+
+function pixel(px, py, scale) {
+  px = wrap(px, scale);
+  py = clamp(py, 0, scale - 1);
+  const data = tileCache.get(Math.floor(px / TILE_PX) + '/' + Math.floor(py / TILE_PX));
+  if (!data) return NaN;
+  const i = ((py % TILE_PX) * TILE_PX + (px % TILE_PX)) * 4;
+  return (data[i] * 256 + data[i + 1] + data[i + 2] / 256) - 32768;
+}
+
+function latToY(lat, scale) {
+  const s = Math.sin(clamp(lat, -85.05, 85.05) * Math.PI / 180);
+  return (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * scale;
+}
+
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+const wrap = (v, size) => ((v % size) + size) % size;
+
+function smooth(values) {
+  const half = Math.floor(SMOOTH_WINDOW / 2);
+  return values.map((_, i) => {
+    let sum = 0, n = 0;
+    for (let j = Math.max(0, i - half); j <= Math.min(values.length - 1, i + half); j++) {
+      sum += values[j]; n++;
+    }
+    return sum / n;
+  });
+}
+
+/* ---------- GPX helpers ---------- */
+
+function readEle(pt) {
+  const el = pt.getElementsByTagNameNS('*', 'ele')[0];
+  const v = el ? parseFloat(el.textContent) : NaN;
+  return Number.isFinite(v) ? v : null;
+}
+
+function writeEle(doc, pt, value) {
+  if (!Number.isFinite(value)) return;
+  let el = pt.getElementsByTagNameNS('*', 'ele')[0];
+  if (!el) {
+    el = doc.createElementNS(pt.namespaceURI, 'ele');
+    pt.insertBefore(el, pt.firstChild);
+  }
+  el.textContent = value.toFixed(1);
+}
+
+/* ---------- results ---------- */
+
+function stats(values) {
+  const clean = values.filter(v => Number.isFinite(v));
+  if (!clean.length) return null;
+  let gain = 0, loss = 0, ref = clean[0];
+  for (const v of clean) {
+    const d = v - ref;
+    if (Math.abs(d) >= GAIN_THRESHOLD) {
+      if (d > 0) gain += d; else loss -= d;
+      ref = v;
+    }
+  }
+  return { gain, loss, min: Math.min(...clean), max: Math.max(...clean) };
+}
+
+function showResults(original, corrected) {
+  const a = stats(original);
+  const b = stats(corrected);
+  const rows = [
+    ['Elevation gain', 'gain'],
+    ['Elevation loss', 'loss'],
+    ['Lowest point', 'min'],
+    ['Highest point', 'max']
+  ];
+  const tbody = resultsEl.querySelector('tbody');
+  tbody.innerHTML = '';
+  for (const [label, key] of rows) {
+    const diff = a ? b[key] - a[key] : null;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${label}</td>`
+      + `<td>${a ? fmt(a[key]) : '—'}</td>`
+      + `<td>${fmt(b[key])}</td>`
+      + `<td>${diff === null ? '—' : (diff > 0 ? '+' : '') + fmt(diff)}</td>`;
+    tbody.appendChild(tr);
+  }
+  resultsEl.classList.remove('hidden');
+  noteEl.textContent = a
+    ? `Gain and loss ignore changes smaller than ${GAIN_THRESHOLD} m, applied the same way to both columns.`
+    : 'The original file had no elevation data, so there is nothing to compare against.';
+}
+
+function fmt(v) { return Math.round(v).toLocaleString() + ' m'; }
+
+/* ---------- saving ---------- */
+
+saveBtn.addEventListener('click', () => {
+  if (!outputText) return;
+  const blob = new Blob([outputText], { type: 'application/gpx+xml' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = outputName;
+  link.click();
+  URL.revokeObjectURL(link.href);
+  statusEl.innerHTML = `<p>Saved as ${outputName}. Your original file is unchanged.</p>`;
+});
+
+function showError(message) {
+  statusEl.innerHTML = `<p class="error">${message}</p>`;
+}
+</script>
+
+</body>
+</html>
