@@ -98,12 +98,16 @@ let currentFile = null;
 let outputName = null;
 let outputText = null;
 
+function track(name, params) {
+  if (typeof gtag === 'function') gtag('event', name, params || {});
+}
+
 /* ---------- choosing a file ---------- */
 
 pickBtn.addEventListener('click', (e) => { e.stopPropagation(); inputEl.click(); });
 dropEl.addEventListener('click', () => inputEl.click());
 inputEl.addEventListener('change', () => {
-  if (inputEl.files[0]) setFile(inputEl.files[0]);
+  if (inputEl.files[0]) { setFile(inputEl.files[0]); track('file_selected', { method: 'picker' }); }
 });
 
 dropEl.addEventListener('dragover', (e) => { e.preventDefault(); dropEl.classList.add('over'); });
@@ -111,7 +115,7 @@ dropEl.addEventListener('dragleave', () => dropEl.classList.remove('over'));
 dropEl.addEventListener('drop', (e) => {
   e.preventDefault();
   dropEl.classList.remove('over');
-  if (e.dataTransfer.files[0]) setFile(e.dataTransfer.files[0]);
+  if (e.dataTransfer.files[0]) { setFile(e.dataTransfer.files[0]); track('file_selected', { method: 'drop' }); }
 });
 
 function setFile(file) {
@@ -168,6 +172,7 @@ async function correct() {
   statusEl.innerHTML = '<p>Done.</p>';
   showResults(original, corrected);
   saveBtn.disabled = false;
+  track('correction_completed', { point_count: trackPoints.length + waypoints.length });
 }
 
 /* ---------- terrain tiles ---------- */
